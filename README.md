@@ -1,6 +1,6 @@
-# MADDOG-V2
+# MADDOG2
 
-MADDOG-V2 is a phylogenetic lineage assignment and analysis workflow for rabies
+MADDOG2 is a phylogenetic lineage assignment and analysis workflow for rabies
 virus (RABV). It places query sequences into major and minor clades, builds a
 tree of each clade's references plus the queries, designates lineages against a
 fixed reference registry, and reports the lineage of every query.
@@ -314,5 +314,5 @@ Without `--apply` it only prints what it would do.
 
 ## Version
 
-MADDOG-V2
+MADDOG2
 Version 2.0.0
