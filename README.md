@@ -35,11 +35,6 @@ maddog-reference-lineages --help
 maddog-emerging-lineage --help
 ```
 
-<<<<<<< HEAD
-## Reference data
-=======
-## Running test data
->>>>>>> ede5d3a8e5ba7072a2d2d62656677a0b865e51ef
 
 All reference data lives under `Datasets/`, which is what `run_maddog.py` reads
 by default:
