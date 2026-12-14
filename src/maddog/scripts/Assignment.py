@@ -177,6 +177,8 @@ class Assignment:
         if s is None:
             return ""
         s = str(s).strip()
+        # gappa reports the full FASTA header; match on the ID token only
+        s = s.split()[0] if s else s
         if self.strip_version and "." in s:
             s = s.split(".", 1)[0]
         return s

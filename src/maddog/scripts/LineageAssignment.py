@@ -1,5 +1,4 @@
 #LineageAssignment.py
-#!/usr/bin/env python3
 
 from __future__ import annotations
 
@@ -11,6 +10,12 @@ from typing import Dict, List, Tuple
 
 import pandas as pd
 from Bio import Phylo
+try:
+    from maddog.scripts.AssignNodeDetails import NodeAssigner
+    from maddog.scripts.deep_recursion import run_with_deep_recursion
+except ImportError:  # run directly as a script path
+    from AssignNodeDetails import NodeAssigner
+    from deep_recursion import run_with_deep_recursion
 
 '''
 python src/maddog/scripts/LineageAssignment.py --tree tmp/tree/Indian-Sub/Indian-Sub.iqtree.treefile --node_assignment tmp/maddog_ref_test --out_prefix maddog_style_scripted
@@ -81,6 +86,18 @@ def lineage_depth(lineage: str) -> int:
         return 0
 
     return lineage.count(".")
+
+
+def clade_lineage(clade: str, lineage: str) -> str:
+    """
+    SEA4, A1.1 -> SEA4_A1.1. Empty and Unassigned lineages are left as-is.
+    """
+    lineage = "" if pd.isna(lineage) else str(lineage).strip()
+
+    if not clade or lineage in ("", "Unassigned"):
+        return lineage
+
+    return f"{clade}_{lineage}"
 
 
 # ------------------------------------------------------------
@@ -284,32 +301,20 @@ def build_tip_lineage_assignments(
     lineage_col: str,
     node_id_col: str,
 ) -> pd.DataFrame:
-    """
-    Assigns every tip to the deepest retained lineage.
-
-    Parent nodes are applied first.
-    Child nodes are applied later and overwrite the parent assignment.
-
-    Example:
-        A1 has seq1,seq2,seq3,seq4
-        A1.1 has seq3,seq4
-
-    Final:
-        seq1 -> A1
-        seq2 -> A1
-        seq3 -> A1.1
-        seq4 -> A1.1
-    """
+   
     df = node_assignment_df.copy()
 
-    # Parent first, child later.
-    # Higher-level lineage depth first.
-    # Larger clades first within same depth.
+    # Parent first, child later. An ancestral node always has more tips than
+    # any node below it, so ordering by tip count is parent-first even for
+    # aliased names (B1 under A1.1.1), where the dot count is not the depth.
     df = df.sort_values(
-        by=["lineage_depth", "descendant_tip_count_numeric"],
-        ascending=[True, False],
+        by=["descendant_tip_count_numeric"],
+        ascending=[False],
         kind="mergesort",
     ).reset_index(drop=True)
+
+    if "lineage_parent" not in df.columns:
+        df["lineage_parent"] = ""
 
     tip_to_assignment = {}
 
@@ -323,6 +328,7 @@ def build_tip_lineage_assignments(
             tip_to_assignment[tip] = {
                 "sequence_id": tip,
                 "lineage": lineage,
+                "lineage_parent": row["lineage_parent"],
                 "assigned_node_id": node_id,
                 "assigned_node_name": node_id,
                 "assigned_node_tip_count": row["descendant_tip_count_numeric"],
@@ -340,6 +346,7 @@ def build_tip_lineage_assignments(
                 {
                     "sequence_id": tip_name,
                     "lineage": "Unassigned",
+                    "lineage_parent": "",
                     "assigned_node_id": "",
                     "assigned_node_name": "",
                     "assigned_node_tip_count": 0,
@@ -349,17 +356,53 @@ def build_tip_lineage_assignments(
     return pd.DataFrame(output_rows)
 
 
+def pin_reference_tips(
+    tip_assignment_df: pd.DataFrame,
+    node_assignment_df: pd.DataFrame,
+    reference_lineages: Path,
+    lineage_col: str,
+    node_id_col: str,
+) -> pd.DataFrame:
+ 
+    reference_df = NodeAssigner.read_reference_lineages(reference_lineages)
+    reference_parents = NodeAssigner.read_reference_parents(reference_df)
+    reference_lineage = dict(zip(reference_df["ID"], reference_df["Lineage"]))
+
+    lineage_node = dict(
+        zip(node_assignment_df[lineage_col], node_assignment_df[node_id_col])
+    )
+    lineage_tip_count = dict(
+        zip(
+            node_assignment_df[lineage_col],
+            node_assignment_df["descendant_tip_count_numeric"],
+        )
+    )
+
+    df = tip_assignment_df.copy()
+    df["assignment_source"] = "tree"
+
+    for index, sequence_id in df["sequence_id"].items():
+        lineage = reference_lineage.get(sequence_id)
+        if lineage is None:
+            continue
+
+        node_id = lineage_node.get(lineage, "")
+        df.at[index, "lineage"] = lineage
+        df.at[index, "lineage_parent"] = reference_parents.get(lineage, "")
+        df.at[index, "assigned_node_id"] = node_id
+        df.at[index, "assigned_node_name"] = node_id
+        df.at[index, "assigned_node_tip_count"] = lineage_tip_count.get(lineage, 0)
+        df.at[index, "assignment_source"] = "registry"
+
+    return df
+
+
 def label_terminal_tips(
     tree,
     tip_assignment_df: pd.DataFrame,
     separator: str = "|",
 ):
-    """
-    Adds lineage to terminal tip labels.
-
-    Example:
-        AF369309 -> AF369309|A1
-    """
+    
     labelled_tree = copy.deepcopy(tree)
 
     tip_to_lineage = dict(
@@ -403,6 +446,7 @@ def write_lineage_node_map(
             "direct_parent_overlap_node",
             "parent_child_tip_difference",
             lineage_col,
+            "lineage_parent",
         ]
         if c in node_assignment_df.columns
     ]
@@ -434,7 +478,7 @@ def write_summary(tip_assignment_df: pd.DataFrame):
 # Main
 # ------------------------------------------------------------
 
-def main():
+def _main():
     parser = argparse.ArgumentParser(
         description=(
             "Annotate a Newick tree with lineage labels from a NodeAssigned table "
@@ -511,6 +555,25 @@ def main():
         type=int,
         default=0,
         help="First internal node index. Default: 0 gives NODE_0000000",
+    )
+
+    parser.add_argument(
+        "--reference_lineages",
+        default=None,
+        help=(
+            "Fixed lineage registry (meta_data.tsv with ID, Lineage, Parent). "
+            "Reference sequences then always keep their registry lineage; "
+            "only query sequences are assigned from the tree."
+        ),
+    )
+
+    parser.add_argument(
+        "--clade",
+        default=None,
+        help=(
+            "Sub-clade name, e.g. SEA4. Adds a clade_lineage column to the tip "
+            "assignments (A1.1 -> SEA4_A1.1); the lineage column stays unprefixed."
+        ),
     )
 
     parser.add_argument(
@@ -622,6 +685,24 @@ def main():
         node_id_col=args.node_id_col,
     )
 
+    if args.reference_lineages:
+        tip_assignment_df = pin_reference_tips(
+            tip_assignment_df,
+            node_assignment_df,
+            Path(args.reference_lineages),
+            lineage_col=args.lineage_col,
+            node_id_col=args.node_id_col,
+        )
+
+    if args.clade:
+        tip_assignment_df.insert(
+            tip_assignment_df.columns.get_loc("lineage") + 1,
+            "clade_lineage",
+            tip_assignment_df["lineage"].apply(
+                lambda lineage: clade_lineage(args.clade, lineage)
+            ),
+        )
+
     tip_assignment_df.to_csv(
         tip_assignment_path,
         sep="\t",
@@ -649,6 +730,10 @@ def main():
     print(f"Wrote tip + internal lineage tree: {tip_and_internal_tree_path}")
 
     write_summary(tip_assignment_df)
+
+
+def main():
+    return run_with_deep_recursion(_main)
 
 
 if __name__ == "__main__":

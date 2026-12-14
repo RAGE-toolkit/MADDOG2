@@ -9,11 +9,19 @@ import pandas as pd
 from Bio import Phylo, SeqIO
 from argparse import ArgumentParser
 from Bio.Phylo.BaseTree import Clade, Tree
+try:
+    from maddog.scripts.deep_recursion import run_with_deep_recursion
+except ImportError:  # run directly as a script path
+    from deep_recursion import run_with_deep_recursion
 
 #python src/maddog/scripts/AssignNodeDetails.py --tree tmp/tree/Indian-Sub/Indian-Sub.iqtree.treefile --output maddog_ref_test --ancestral_fasta tmp/tree/Indian-Sub/Indian-Sub.treetime_ancestral/ancestral_sequences.fasta
 
 class NodeAssigner:
-    def __init__(self, tree, ancestral_fasta, base_dir, ancestral_prefix, ancestral_digits, ancestral_index_base, support_mode, internal_order, no_tip_labels, min_bootstrap, min_tips, min_parent_tip_diff, min_exclusive_tips):
+    # Characters that carry no base call. A position where either sequence
+    # holds one of these reflects sequence coverage, not a substitution.
+    MISSING_CHARACTERS = frozenset({"-", "N", "?", ".", "~"})
+
+    def __init__(self, tree, ancestral_fasta, base_dir, ancestral_prefix, ancestral_digits, ancestral_index_base, support_mode, internal_order, no_tip_labels, min_bootstrap, min_tips, min_parent_tip_diff, min_exclusive_tips, ancestral_tree=None, alias_style="sequential", min_parent_mutations=1, difference_rule="maddog", min_coverage=0.0):
         self.tree = tree
         self.ancestral_fasta = ancestral_fasta
         self.base_dir = base_dir
@@ -27,6 +35,11 @@ class NodeAssigner:
         self.min_tips = min_tips
         self.min_parent_tip_diff = min_parent_tip_diff
         self.min_exclusive_tips = min_exclusive_tips
+        self.ancestral_tree = ancestral_tree
+        self.alias_style = alias_style
+        self.min_parent_mutations = min_parent_mutations
+        self.difference_rule = difference_rule
+        self.min_coverage = min_coverage
 
     def load_tree(self):
         if not hasattr(self, "_tree_cache"):
@@ -223,12 +236,120 @@ class NodeAssigner:
         return sequences
 
 
+    def resolve_ancestral_tree(self):
+        """Use the TreeTime tree given, else annotated_tree.nexus beside the FASTA."""
+        if self.ancestral_tree is not None:
+            return Path(self.ancestral_tree)
+
+        if self.ancestral_fasta is None:
+            return None
+
+        candidate = Path(self.ancestral_fasta).with_name("annotated_tree.nexus")
+        return candidate if candidate.exists() else None
+
+
+    @staticmethod
+    def _vertex_keys(tree, tip_index):
+        """
+        Key every internal node by the tip sets of the subtrees around it.
+
+        The key is independent of rooting and child order, so the same node
+        has the same key in the TreeTime tree and in the rerooted tree.
+        """
+        all_tips = (1 << len(tip_index)) - 1
+        masks = {}
+
+        for clade in tree.find_clades(order="postorder"):
+            if clade.is_terminal():
+                masks[clade] = 1 << tip_index[clade.name]
+            else:
+                mask = 0
+                for child in clade.clades:
+                    mask |= masks[child]
+                masks[clade] = mask
+
+        keys = {}
+
+        for clade in tree.get_nonterminals():
+            parts = [masks[child] for child in clade.clades]
+            outside = all_tips ^ masks[clade]
+            if outside:
+                parts.append(outside)
+            keys[clade] = frozenset(parts)
+
+        return keys
+
+
+    def ancestral_name_map(self):
+        """
+        Map this tree's internal node IDs to TreeTime's names for the same nodes.
+
+        TreeTime numbers NODE_* in its own (unrooted, unladderized) tree, so the
+        preorder IDs of the rerooted tree cannot be looked up directly.
+        Returns None when no TreeTime tree is available.
+        """
+        ancestral_tree_path = self.resolve_ancestral_tree()
+
+        if ancestral_tree_path is None:
+            print(
+                "WARNING: no TreeTime annotated tree found; matching ancestral "
+                "sequences by NODE_* ID, which is only valid if TreeTime ran "
+                "on this exact tree."
+            )
+            return None
+
+        ancestral_tree = Phylo.read(str(ancestral_tree_path), "nexus")
+        tree = self.load_tree()
+
+        tip_names = sorted(tip.name for tip in tree.get_terminals())
+        ancestral_tip_names = sorted(tip.name for tip in ancestral_tree.get_terminals())
+
+        if tip_names != ancestral_tip_names:
+            raise ValueError(
+                f"Tips in {ancestral_tree_path} do not match tips in {self.tree}."
+            )
+
+        tip_index = {name: i for i, name in enumerate(tip_names)}
+
+        # Bio.Phylo's NEXUS parser stores a node label followed by a
+        # [&mutations=...] comment in clade.confidence instead of clade.name.
+        ancestral_by_key = {
+            key: clade.name or (
+                str(clade.confidence) if clade.confidence is not None else None
+            )
+            for clade, key in self._vertex_keys(ancestral_tree, tip_index).items()
+        }
+
+        clade_to_node_id, _ = self._internal_clade_node_maps()
+        name_map = {
+            clade_to_node_id[clade]: ancestral_by_key.get(key)
+            for clade, key in self._vertex_keys(tree, tip_index).items()
+        }
+
+        matched = sum(1 for name in name_map.values() if name is not None)
+        print(
+            f"Matched {matched}/{len(name_map)} internal nodes to TreeTime "
+            f"nodes in {ancestral_tree_path}"
+        )
+
+        return name_map
+
+
     def add_ancestral_sequence(self, df):
         ancestral_sequences = self.read_ancestral_fasta()
+        name_map = self.ancestral_name_map() if ancestral_sequences else None
 
         df = df.copy()
 
-        df["ancestral_sequence"] = df["node_id"].map(ancestral_sequences)
+        if name_map is None:
+            df["ancestral_sequence"] = df["node_id"].map(ancestral_sequences)
+        else:
+            # Tips keep their own names; internal nodes use the topology match.
+            df["ancestral_sequence"] = df["node_id"].map(
+                lambda node_id: ancestral_sequences.get(
+                    name_map[node_id] if node_id in name_map else node_id
+                )
+            )
         df["ancestral_sequence_available"] = df["ancestral_sequence"].notna()
 
         df["ancestral_sequence_length"] = df["ancestral_sequence"].apply(
@@ -285,10 +406,46 @@ class NodeAssigner:
         return diff_positions
 
 
+    def parent_diff_positions(self, node_sequence, parent_sequence):
+        """Positions carrying a substitution on the branch from parent to node.
+
+        A lineage-defining mutation is a substitution that arose on the branch
+        leading to the node, so the node's reconstructed ancestral sequence is
+        compared with its parent's. Gap and ambiguity characters are ignored on
+        both sides: a position where either sequence lacks coverage reflects
+        sequence length, not a substitution, and must not define a lineage.
+        """
+        if not isinstance(node_sequence, str):
+            return set()
+
+        if not isinstance(parent_sequence, str):
+            return set()
+
+        return {
+            i
+            for i, (node_base, parent_base) in enumerate(
+                zip(node_sequence.upper(), parent_sequence.upper())
+            )
+            if node_base != parent_base
+            and node_base not in self.MISSING_CHARACTERS
+            and parent_base not in self.MISSING_CHARACTERS
+        }
+
+
     def add_descendant_difference(self, df, observed_fasta):
         observed_sequences = self.read_observed_fasta(observed_fasta)
 
         df = df.copy()
+
+        # Ancestral sequence of every node, so each row can reach its parent's.
+        ancestral_by_node = {}
+
+        if "node_id" in df.columns and "ancestral_sequence" in df.columns:
+            for node_id, node_sequence in zip(
+                df["node_id"],
+                df["ancestral_sequence"]
+            ):
+                ancestral_by_node[node_id] = node_sequence
 
         compared_counts = []
         missing_counts = []
@@ -298,6 +455,7 @@ class NodeAssigner:
         maddog_diff_positions = []
         has_descendant_differences = []
         descendants_with_differences = []
+        descendant_diff_counts_legacy = []
 
         for _, row in df.iterrows():
 
@@ -338,12 +496,34 @@ class NodeAssigner:
                     descendants_diff_list.append(f"{tip_name}:{nt_diff}")
 
             if isinstance(ancestral_sequence, str):
-                diff_positions = self.ancestor_diff_positions_all(
+                legacy_diff_positions = self.ancestor_diff_positions_all(
                     ancestral_sequence,
                     compared_sequences
                 )
             else:
-                diff_positions = set()
+                legacy_diff_positions = set()
+
+            # Lineage-defining mutations: substitutions on the branch from the
+            # parent, with gap-only positions excluded. The older comparison
+            # (every descendant differs from this node's own ancestral
+            # sequence) is kept alongside for diagnostics only, because on a
+            # gappy alignment it is satisfied by terminal gap columns rather
+            # than by substitutions.
+            parent_node_id = row.get("parent_node_id", pd.NA)
+
+            if parent_node_id is None or parent_node_id == "":
+                parent_sequence = None
+            elif isinstance(parent_node_id, float) and pd.isna(parent_node_id):
+                parent_sequence = None
+            else:
+                parent_sequence = ancestral_by_node.get(parent_node_id)
+
+            diff_positions = self.parent_diff_positions(
+                ancestral_sequence,
+                parent_sequence
+            )
+
+            descendant_diff_counts_legacy.append(len(legacy_diff_positions))
 
             diff_positions_1based = sorted([x + 1 for x in diff_positions])
 
@@ -377,6 +557,7 @@ class NodeAssigner:
         df["max_descendant_nt_differences"] = max_differences
         df["maddog_diff_count"] = maddog_diff_counts
         df["maddog_diff_positions_1based"] = maddog_diff_positions
+        df["descendant_diff_count_legacy"] = descendant_diff_counts_legacy
         df["has_descendant_nt_difference"] = has_descendant_differences
         df["descendants_with_difference"] = descendants_with_differences
 
@@ -494,20 +675,84 @@ class NodeAssigner:
             result_df["node_type"] == "internal"
         ].copy()
 
-        result_df = result_df[
+        # Nodes carrying a fixed registry lineage are exempt from every filter
+        # below, so a lineage is never dropped or renamed because this tree's
+        # support is lower or because a new node took its direct members.
+        protected = set()
+        if reference_lineages is not None:
+            protected = self.reference_mrca_node_ids(
+                result_df,
+                reference_lineages,
+                allow_missing_reference_tips=allow_missing_reference_tips,
+            )
+        self.protected_node_ids = protected
+
+        # With a registry, every reference sequence already has its lineage,
+        # so a new lineage is defined by the query sequences (tips not in the
+        # registry) alone: size and exclusive-tip rules count queries only.
+        self.query_tips = None
+        if reference_lineages is not None:
+            reference_ids = set(self.read_reference_lineages(reference_lineages)["ID"])
+            self.query_tips = {
+                tip.name for tip in self.load_tree().get_terminals()
+            } - reference_ids
+            result_df["query_tip_count"] = result_df["descendant_tip_labels"].apply(
+                lambda labels: len(self._tip_set(labels) & self.query_tips)
+            )
+
+        # MADDOG's coverage rule (node_info.r; off in node_info_nolength.R):
+        # low-coverage sequences stay in their clades but do not count
+        # towards a node's size.
+        low_coverage = self.low_coverage_tips(fasta_for_descendants)
+        self.low_coverage = low_coverage
+        if low_coverage:
+            print(
+                f"{len(low_coverage)} sequences below {self.min_coverage:.0%} "
+                "coverage are not counted towards lineage size."
+            )
+
+        def countable(labels):
+            tips = self._tip_set(labels) - low_coverage
+            if self.query_tips is not None:
+                tips &= self.query_tips
+            return len(tips)
+
+        result_df["countable_tip_count"] = result_df["descendant_tip_labels"].apply(countable)
+        size = result_df["countable_tip_count"]
+
+        def keep(mask):
+            return result_df[mask | result_df["node_id"].isin(protected)].copy()
+
+        # A new lineage may only branch off below the registry lineages: a node
+        # that contains a registry lineage would insert a new parent above it.
+        parent_of = dict(zip(raw_df["node_id"], raw_df["parent_node_id"]))
+        wraps_registry = set()
+        for node_id in protected:
+            parent = parent_of.get(node_id, "")
+            while isinstance(parent, str) and parent and parent not in wraps_registry:
+                wraps_registry.add(parent)
+                parent = parent_of.get(parent, "")
+        result_df = keep(~result_df["node_id"].isin(wraps_registry))
+
+        result_df = keep(
             result_df["bootstrap_numeric"].notna()
-        ].copy()
+            & (result_df["bootstrap_numeric"] >= self.min_bootstrap)
+        )
 
-        result_df = result_df[
-            result_df["bootstrap_numeric"] >= self.min_bootstrap
-        ].copy()
+        result_df = keep(size.loc[result_df.index] >= self.min_tips)
 
-        result_df = result_df[
-            result_df["descendant_tip_count"] >= self.min_tips
-        ].copy()
+        # Sequence difference filter.
+        #   maddog: as original MADDOG node_info.r, keep nodes where every
+        #     descendant differs from the node's ancestral sequence at one or
+        #     more positions. Any character counts, including gaps and N.
+        #   parent_mutations: a lineage needs at least min_parent_mutations
+        #     real A/C/G/T changes from its parent lineage.
+        use_parent_mutations = (
+            require_descendant_difference
+            and self.difference_rule == "parent_mutations"
+        )
 
-        # NodeInfo-like difference filter: keep only nodes with diff_count != 0
-        if require_descendant_difference:
+        if require_descendant_difference and not use_parent_mutations:
             if "maddog_diff_count" not in result_df.columns:
                 raise ValueError(
                     "maddog_diff_count column is missing. "
@@ -520,9 +765,28 @@ class NodeAssigner:
                 errors="coerce"
             ).fillna(0)
 
-            result_df = result_df[
-                result_df["maddog_diff_count_numeric"] != 0
-            ].copy()
+            result_df = keep(result_df["maddog_diff_count_numeric"] != 0)
+
+        if use_parent_mutations:
+            if "ancestral_sequence" not in raw_df.columns:
+                raise ValueError(
+                    "Ancestral sequences are missing. Provide --ancestral_fasta "
+                    "containing NODE_* sequences."
+                )
+
+            self.sequence_by_node = {
+                node_id: sequence
+                for node_id, sequence in zip(raw_df["node_id"], raw_df["ancestral_sequence"])
+                if isinstance(sequence, str)
+            }
+            root_ids = raw_df.loc[
+                raw_df["parent_node_id"].fillna("").astype(str) == "", "node_id"
+            ]
+            self.root_sequence = (
+                self.sequence_by_node.get(root_ids.iloc[0]) if len(root_ids) else None
+            )
+
+            result_df = self.remove_nodes_without_parent_mutations(result_df)
 
         # overlap handling
         result_df = self.add_overlap_information(result_df)
@@ -550,6 +814,11 @@ class NodeAssigner:
 
         # Recompute overlap/parent columns after removing near-identical child nodes.
         result_df = self.add_overlap_information(result_df)
+
+        # Removing nodes changes which lineage is each node's parent, so check
+        # the mutation rule again against the final parents.
+        if use_parent_mutations:
+            result_df = self.remove_nodes_without_parent_mutations(result_df)
 
         # Recompute final exclusive tip counts after parent-child filtering.
         result_df = self.add_exclusive_tip_assignment(result_df)
@@ -712,6 +981,83 @@ class NodeAssigner:
         return df
 
 
+    def low_coverage_tips(self, fasta):
+        """
+        Sequences whose N and gap content exceeds (1 - min_coverage) of the
+        alignment length, as MADDOG node_info.r (95% coverage by default).
+        """
+        if not self.min_coverage or fasta is None:
+            return set()
+
+        low = set()
+        tree_tips = {tip.name for tip in self.load_tree().get_terminals()}
+
+        for record in SeqIO.parse(fasta, "fasta"):
+            if record.id not in tree_tips:
+                continue
+            seq = str(record.seq).upper()
+            missing = seq.count("N") + seq.count("-")
+            if len(seq) - missing < len(seq) * self.min_coverage:
+                low.add(record.id)
+
+        return low
+
+
+    @staticmethod
+    def count_real_mutations(seq1, seq2):
+        """A/C/G/T differences only; gaps, N and ambiguity codes are ignored."""
+        valid = {"A", "C", "G", "T"}
+        return sum(
+            1 for a, b in zip(seq1, seq2)
+            if a != b and a in valid and b in valid
+        )
+
+
+    def remove_nodes_without_parent_mutations(self, df):
+        """
+        Iteratively remove candidate nodes whose ancestral sequence has fewer
+        than min_parent_mutations real A/C/G/T differences from the closest
+        candidate ancestor (or the tree root for top-level candidates).
+
+        Such a node is not genetically distinct from its parent lineage. Nodes
+        without a reconstructed sequence to compare are kept. Registry lineage
+        nodes are always kept.
+        """
+        result_df = df.copy()
+        protected = getattr(self, "protected_node_ids", set())
+
+        while not result_df.empty:
+            result_df = self.add_overlap_information(result_df)
+            counts = []
+
+            for _, row in result_df.iterrows():
+                own = self.sequence_by_node.get(row["node_id"])
+                parent_id = row.get("direct_parent_overlap_node", "")
+                parent = (
+                    self.sequence_by_node.get(parent_id) if parent_id
+                    else self.root_sequence
+                )
+                if own is None or parent is None:
+                    counts.append(pd.NA)
+                else:
+                    counts.append(self.count_real_mutations(parent, own))
+
+            result_df["parent_lineage_mutations"] = counts
+
+            too_few = (
+                result_df["parent_lineage_mutations"].notna()
+                & (result_df["parent_lineage_mutations"].fillna(0) < self.min_parent_mutations)
+                & ~result_df["node_id"].isin(protected)
+            )
+
+            if not too_few.any():
+                return result_df
+
+            result_df = result_df.loc[~too_few].copy()
+
+        return result_df
+
+
     def remove_nearly_identical_overlaps(self, df):
         """
         Removes nested child nodes that are too similar to their parent.
@@ -741,8 +1087,12 @@ class NodeAssigner:
             parent_node = row.get("direct_parent_overlap_node", "")
             tip_diff = row.get("parent_child_tip_difference", pd.NA)
 
-            # No overlapping parent, keep it
-            if parent_node == "" or pd.isna(tip_diff):
+            # No overlapping parent, or a fixed registry lineage: keep it
+            if (
+                parent_node == ""
+                or pd.isna(tip_diff)
+                or row["node_id"] in getattr(self, "protected_node_ids", set())
+            ):
                 keep_rows.append(True)
                 continue
 
@@ -752,11 +1102,58 @@ class NodeAssigner:
             else:
                 keep_rows.append(False)
 
-        return df[keep_rows].copy()
+        # .loc, not df[...]: an empty list would select zero columns.
+        return df.loc[keep_rows].copy()
 
 
-    def read_reference_lineages(self, path):
-        """Read a fixed two-column ID/Lineage lineage registry."""
+    @staticmethod
+    def _dotted_parent(lineage):
+        return lineage.rsplit(".", 1)[0] if "." in lineage else ""
+
+
+    @classmethod
+    def read_reference_parents(cls, reference_df):
+        """
+        Map every registry lineage to its parent lineage ("" for top level).
+
+        Uses the optional Parent column, which is required to place aliased
+        lineages (e.g. B1 under A1.1.1); otherwise falls back to the dotted
+        prefix (A1.1 -> A1).
+        """
+        parents = {}
+
+        for lineage, parent in zip(reference_df["Lineage"], reference_df["Parent"]):
+            parent = parent or cls._dotted_parent(lineage)
+            if parents.setdefault(lineage, parent) != parent:
+                raise ValueError(
+                    f"Fixed lineage {lineage} has conflicting parents in the "
+                    f"registry: {parents[lineage]} and {parent}"
+                )
+
+        # Parents with no direct members are still lineages in the hierarchy.
+        pending = [parent for parent in parents.values() if parent]
+        while pending:
+            lineage = pending.pop()
+            if lineage not in parents:
+                parents[lineage] = cls._dotted_parent(lineage)
+                if parents[lineage]:
+                    pending.append(parents[lineage])
+
+        for lineage in parents:
+            seen = set()
+            current = lineage
+            while current:
+                if current in seen:
+                    raise ValueError(f"Fixed lineage parents form a cycle at {lineage}")
+                seen.add(current)
+                current = parents.get(current, "")
+
+        return parents
+
+
+    @staticmethod
+    def read_reference_lineages(path):
+        """Read a fixed ID/Lineage lineage registry with an optional Parent column."""
         path = Path(path)
 
         if path.suffix.lower() == ".csv":
@@ -773,9 +1170,13 @@ class NodeAssigner:
                 f"Available columns: {list(reference_df.columns)}"
             )
 
-        reference_df = reference_df[["ID", "Lineage"]].copy()
+        if "Parent" not in reference_df.columns:
+            reference_df["Parent"] = ""
+
+        reference_df = reference_df[["ID", "Lineage", "Parent"]].copy()
         reference_df["ID"] = reference_df["ID"].fillna("").str.strip()
         reference_df["Lineage"] = reference_df["Lineage"].fillna("").str.strip()
+        reference_df["Parent"] = reference_df["Parent"].fillna("").str.strip()
         reference_df = reference_df[
             (reference_df["ID"] != "") & (reference_df["Lineage"] != "")
         ].copy()
@@ -819,37 +1220,57 @@ class NodeAssigner:
         selected_df,
         reference_lineages,
         allow_missing_reference_tips=False,
+        check_collisions=True,
     ):
         """
         Map each fixed lineage to its MRCA in the current tree.
 
         The registry is exclusive: each ID appears once under its most specific
         lineage. A parent lineage is defined by its direct members plus all
-        members assigned to descendant labels (for example A1 includes A1.1).
+        members of its descendant lineages, following the registry's parent
+        links (A1 includes A1.1, and A1.1.1 includes its alias B1).
 
         Only an MRCA that remains in selected_df can receive the fixed name.
         Missing/filtered MRCAs are reported rather than silently moved to a
         different node.
+
+        Returns (node_id -> lineage, lineage -> parent lineage, report).
         """
         tree = self.load_tree()
         reference_df = self.read_reference_lineages(reference_lineages)
+        reference_parents = self.read_reference_parents(reference_df)
         tree_tip_names = {tip.name for tip in tree.get_terminals()}
         clade_to_node_id, _ = self._internal_clade_node_maps()
         selected_node_ids = set(selected_df["node_id"].astype(str))
 
+        children = {}
+        for lineage, parent in reference_parents.items():
+            if parent:
+                children.setdefault(parent, []).append(lineage)
+
+        def hierarchy_depth(lineage):
+            depth = 0
+            while reference_parents.get(lineage):
+                lineage = reference_parents[lineage]
+                depth += 1
+            return depth
+
         fixed_node_to_lineage = {}
         report_rows = []
         all_lineages = sorted(
-            reference_df["Lineage"].unique(),
-            key=lambda value: (value.count("."), value),
+            reference_parents,
+            key=lambda value: (hierarchy_depth(value), value),
         )
 
         for lineage in all_lineages:
-            lineage_values = reference_df["Lineage"].astype(str)
-            mask = (
-                (lineage_values == lineage)
-                | lineage_values.str.startswith(lineage + ".")
-            )
+            members = {lineage}
+            pending = list(children.get(lineage, []))
+            while pending:
+                child = pending.pop()
+                members.add(child)
+                pending.extend(children.get(child, []))
+
+            mask = reference_df["Lineage"].isin(members)
             defining_ids = reference_df.loc[mask, "ID"].tolist()
             present_ids = [x for x in defining_ids if x in tree_tip_names]
             missing_ids = [x for x in defining_ids if x not in tree_tip_names]
@@ -884,6 +1305,8 @@ class NodeAssigner:
                     status = "mrca_is_not_internal"
                 elif mrca_node_id not in selected_node_ids:
                     status = "mrca_filtered_from_selected_nodes"
+                elif mrca_node_id in fixed_node_to_lineage and not check_collisions:
+                    status = "mrca_shared_with_" + fixed_node_to_lineage[mrca_node_id]
                 elif mrca_node_id in fixed_node_to_lineage:
                     other = fixed_node_to_lineage[mrca_node_id]
                     raise ValueError(
@@ -897,6 +1320,7 @@ class NodeAssigner:
             report_rows.append(
                 {
                     "lineage": lineage,
+                    "parent_lineage": reference_parents.get(lineage, ""),
                     "defining_reference_tip_count": len(defining_ids),
                     "present_reference_tip_count": len(present_ids),
                     "missing_reference_tip_count": len(missing_ids),
@@ -907,19 +1331,62 @@ class NodeAssigner:
                 }
             )
 
-        return fixed_node_to_lineage, pd.DataFrame(report_rows)
+        return fixed_node_to_lineage, reference_parents, pd.DataFrame(report_rows)
+
+
+    def reference_mrca_node_ids(
+        self,
+        internal_df,
+        reference_lineages,
+        allow_missing_reference_tips=False,
+    ):
+        """NODE_* IDs of every fixed lineage's MRCA in the current tree, before filtering."""
+        fixed_node_to_lineage, _, _ = self.map_fixed_lineages_to_mrcas(
+            internal_df,
+            reference_lineages,
+            allow_missing_reference_tips=allow_missing_reference_tips,
+            check_collisions=False,
+        )
+        return set(fixed_node_to_lineage)
+
+
+    # MADDOG allows at most A1.1.1; a deeper child is aliased to a new letter
+    # whose parent is recorded explicitly. alias_style "sequential" takes the
+    # next free letter (A1.1.1.1 -> B1); "prefix" extends the parent's letters
+    # so the family stays visible (P1.2.2.1 -> PA1, then PB1, ...).
+    MAX_SUBLEVELS = 2
+
+    @staticmethod
+    def _letter_code(index):
+        """0 -> A, 25 -> Z, 26 -> AA, 27 -> AB, ..."""
+        code = ""
+        index += 1
+        while index > 0:
+            index, remainder = divmod(index - 1, 26)
+            code = chr(ord("A") + remainder) + code
+        return code
+
+
+    @staticmethod
+    def _letter_index(code):
+        """A -> 0, Z -> 25, AA -> 26, ... (inverse of _letter_code)."""
+        index = 0
+        for char in code.upper():
+            index = index * 26 + (ord(char) - ord("A") + 1)
+        return index - 1
 
 
     def _next_top_lineage(self, used_lineages, root_prefix="A"):
-        start_letter = ord(str(root_prefix)[0].upper())
-        index = 0
+        # Like MADDOG/Pango, a new letter comes after the highest letter already
+        # in use, so gaps left by retired names are never reused.
+        index = ord(str(root_prefix)[0].upper()) - ord("A")
+        for lineage in used_lineages:
+            letters = re.match(r"[A-Za-z]+", str(lineage))
+            if letters:
+                index = max(index, self._letter_index(letters.group(0)) + 1)
 
         while True:
-            letter_number = start_letter + index
-            if letter_number <= ord("Z"):
-                candidate = f"{chr(letter_number)}1"
-            else:
-                candidate = f"{root_prefix}{index + 1}"
+            candidate = f"{self._letter_code(index)}1"
 
             if candidate not in used_lineages:
                 return candidate
@@ -927,7 +1394,20 @@ class NodeAssigner:
             index += 1
 
 
-    def _next_child_lineage(self, parent_lineage, used_lineages):
+    def _next_prefixed_alias(self, parent_lineage, used_lineages):
+        letters = re.match(r"[A-Za-z]+", parent_lineage)
+        base = letters.group(0) if letters else ""
+        index = 0
+
+        while True:
+            candidate = f"{base}{self._letter_code(index)}1"
+            if candidate not in used_lineages:
+                return candidate
+            index += 1
+
+
+    @staticmethod
+    def _next_dotted_child(parent_lineage, used_lineages):
         child_index = 1
 
         while True:
@@ -935,6 +1415,15 @@ class NodeAssigner:
             if candidate not in used_lineages:
                 return candidate
             child_index += 1
+
+
+    def _next_child_lineage(self, parent_lineage, used_lineages, root_prefix="A"):
+        if parent_lineage.count(".") >= self.MAX_SUBLEVELS:
+            if getattr(self, "alias_style", "sequential") == "prefix":
+                return self._next_prefixed_alias(parent_lineage, used_lineages)
+            return self._next_top_lineage(used_lineages, root_prefix=root_prefix)
+
+        return self._next_dotted_child(parent_lineage, used_lineages)
 
 
     def assign_hierarchical_lineages(
@@ -992,10 +1481,11 @@ class NodeAssigner:
         )
 
         fixed_node_to_lineage = {}
+        reference_parents = {}
         report_df = pd.DataFrame()
 
         if reference_lineages is not None:
-            fixed_node_to_lineage, report_df = self.map_fixed_lineages_to_mrcas(
+            fixed_node_to_lineage, reference_parents, report_df = self.map_fixed_lineages_to_mrcas(
                 df,
                 reference_lineages,
                 allow_missing_reference_tips=allow_missing_reference_tips,
@@ -1014,7 +1504,17 @@ class NodeAssigner:
             print(f"Wrote fixed-lineage MRCA report: {report_path}")
 
         lineage_map = dict(fixed_node_to_lineage)
-        used_lineages = set(lineage_map.values())
+        lineage_parent = {
+            lineage: reference_parents.get(lineage, "")
+            for lineage in lineage_map.values()
+        }
+        # Every registry name stays reserved, including ones whose MRCA was not
+        # selected in this tree, so a new lineage can never take a pinned name.
+        used_lineages = set(lineage_map.values()) | set(reference_parents)
+
+        # Aliased new lineage -> the dotted name it stands for (PA1 -> P1.2.2.1).
+        alias_of = {}
+        used_dotted = set(used_lineages)
 
         # Traverse selected nodes from roots to descendants. Fixed labels win;
         # unnamed nodes receive the next unused stable hierarchical label.
@@ -1031,13 +1531,19 @@ class NodeAssigner:
                     lineage_map[node_id] = self._next_child_lineage(
                         parent_lineage,
                         used_lineages,
+                        root_prefix=root_prefix,
                     )
+                    if parent_lineage.count(".") >= self.MAX_SUBLEVELS:
+                        dotted = self._next_dotted_child(parent_lineage, used_dotted)
+                        alias_of[lineage_map[node_id]] = dotted
+                        used_dotted.add(dotted)
                 else:
                     lineage_map[node_id] = self._next_top_lineage(
                         used_lineages,
                         root_prefix=root_prefix,
                     )
 
+                lineage_parent[lineage_map[node_id]] = parent_lineage or ""
                 used_lineages.add(lineage_map[node_id])
 
             children = children_by_parent.get(node_id, [])
@@ -1045,6 +1551,8 @@ class NodeAssigner:
                 stack.append(child_id)
 
         df["lineage"] = df["node_id"].astype(str).map(lineage_map).fillna("")
+        df["lineage_parent"] = df["lineage"].map(lineage_parent).fillna("")
+        df["alias_of"] = df["lineage"].map(alias_of).fillna("")
         df["lineage_status"] = df["node_id"].astype(str).apply(
             lambda node_id: "existing" if node_id in fixed_node_to_lineage else "new"
         )
@@ -1219,7 +1727,8 @@ class NodeAssigner:
         uniquely assigned tips.
 
         Original MADDOG repeats the exclusive assignment until no selected
-        cluster has fewer than 2 uniquely assigned sequences.
+        cluster has fewer than 2 uniquely assigned sequences. With a reference
+        registry, only query tips count, and registry lineage nodes are kept.
         """
 
         result_df = df.copy()
@@ -1233,7 +1742,17 @@ class NodeAssigner:
             result_df = self.add_overlap_information(result_df)
             result_df = self.add_exclusive_tip_assignment(result_df)
 
-            too_small = result_df["exclusive_tip_count"] < min_exclusive_tips
+            exclusive_count = result_df["exclusive_tip_count"]
+            query_tips = getattr(self, "query_tips", None)
+            if query_tips is not None:
+                exclusive_count = result_df["exclusive_tip_labels"].apply(
+                    lambda labels: len(self._tip_set(labels) & query_tips)
+                )
+
+            too_small = (
+                (exclusive_count < min_exclusive_tips)
+                & ~result_df["node_id"].isin(getattr(self, "protected_node_ids", set()))
+            )
 
             if not too_small.any():
                 return result_df
@@ -1248,7 +1767,7 @@ class NodeAssigner:
                     "Check overlap logic or input tree."
                 )
 
-def main():
+def _main():
     parser = ArgumentParser(
         description="Link ancestral node details to tree"
     )
@@ -1265,6 +1784,16 @@ def main():
         "--ancestral_fasta",
         default=None,
         help="Optional ancestral sequences FASTA. IDs usually look like NODE_0000000.",
+    )
+
+    parser.add_argument(
+        "--ancestral_tree",
+        default=None,
+        help=(
+            "TreeTime annotated tree whose node names match --ancestral_fasta. "
+            "Used to match ancestral sequences to nodes by topology. Default: "
+            "annotated_tree.nexus next to --ancestral_fasta, if present."
+        ),
     )
 
     parser.add_argument(
@@ -1344,7 +1873,10 @@ def main():
         default=10,
         help=(
             "Minimum number of descendant tips required to keep an "
-            "internal node. Default: 10, matching the MADDOG concept."
+            "internal node, not counting sequences below --min_coverage. "
+            "With --reference_lineages, counts query tips only, and registry "
+            "lineages are exempt. Default: 10, matching "
+            "the MADDOG concept."
         ),
     )
 
@@ -1357,7 +1889,43 @@ def main():
     parser.add_argument(
         "--no_descendant_difference_filter",
         action="store_true",
-        help="Do not filter by descendant ancestral sequence difference.",
+        help="Do not require lineages to differ in sequence from their parent lineage.",
+    )
+
+    parser.add_argument(
+        "--min_coverage",
+        type=float,
+        default=0.0,
+        help=(
+            "As MADDOG node_info.r: sequences with less than this fraction of "
+            "non-N, non-gap alignment positions do not count towards "
+            "--min_tips. Use 0.95 for whole-genome datasets. Default: 0 "
+            "(off, as MADDOG node_info_nolength.R for partial/gene sequences)"
+        ),
+    )
+
+    parser.add_argument(
+        "--difference_rule",
+        choices=["maddog", "parent_mutations"],
+        default="maddog",
+        help=(
+            "Sequence difference a lineage needs. maddog: as original MADDOG, "
+            "every descendant differs from the node's ancestral sequence "
+            "(gaps and N count). parent_mutations: at least "
+            "--min_parent_mutations A/C/G/T changes from the parent lineage. "
+            "Default: maddog"
+        ),
+    )
+
+    parser.add_argument(
+        "--min_parent_mutations",
+        type=int,
+        default=1,
+        help=(
+            "Minimum A/C/G/T differences between a lineage's ancestral sequence "
+            "and its parent lineage's (gaps and N ignored). Used with "
+            "--difference_rule parent_mutations. Default: 1"
+        ),
     )
 
     parser.add_argument(
@@ -1376,7 +1944,8 @@ def main():
         default=2,
         help=(
             "Minimum number of uniquely assigned tips required to keep "
-            "a candidate node. Default: 2, matching MADDOG overlap handling."
+            "a candidate node. With --reference_lineages, counts query tips "
+            "only. Default: 2, matching MADDOG overlap handling."
         ),
     )
 
@@ -1387,6 +1956,17 @@ def main():
             "Optional fixed lineage registry with tab-separated columns ID and "
             "Lineage. Each reference ID must appear once under its most "
             "specific lineage."
+        ),
+    )
+
+    parser.add_argument(
+        "--alias_style",
+        choices=["sequential", "prefix"],
+        default="sequential",
+        help=(
+            "How to name a new lineage deeper than X1.1.1. sequential: next "
+            "free letter (B1). prefix: extend the parent's letters, so a child "
+            "of P1.2.2 becomes PA1. Default: sequential"
         ),
     )
 
@@ -1424,6 +2004,11 @@ def main():
         args.min_tips,
         args.min_parent_tip_diff,
         args.min_exclusive_tips,
+        ancestral_tree=args.ancestral_tree,
+        alias_style=args.alias_style,
+        min_parent_mutations=args.min_parent_mutations,
+        difference_rule=args.difference_rule,
+        min_coverage=args.min_coverage,
     )
 
     df = checker.node_table()
@@ -1445,6 +2030,10 @@ def main():
         df.to_csv(output_path, index=False)
     else:
         df.to_csv(output_path, sep="\t", index=False)
+
+
+def main():
+    return run_with_deep_recursion(_main)
 
 
 if __name__ == "__main__":

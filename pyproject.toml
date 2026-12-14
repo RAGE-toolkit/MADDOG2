@@ -30,7 +30,13 @@ maddog-reroot = "maddog.scripts.TreeReRoot:main"
 maddog-assign-nodes = "maddog.scripts.AssignNodeDetails:main"
 maddog-lineage-assignment = "maddog.scripts.LineageAssignment:main"
 maddog-reduce-lineages = "maddog.scripts.reduce_tip_lineage_assignments_mrca:main"
-
+maddog-emerging-lineage = "maddog.scripts.EmergingLineage:main"
+maddog-reference-lineages = "maddog.scripts.ReferenceLineages:main"
+# Standalone steps, not part of the run_maddog.py workflow.
+maddog-extract-subclades = "maddog.scripts.ExtractSubclades:main"
+maddog-summarise = "maddog.scripts.summarise:main"
+maddog-plot-tree = "maddog.scripts.plot_tree:main"
+maddog-plot-tree-html = "maddog.scripts.plot_tree_html:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

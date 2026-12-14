@@ -107,7 +107,7 @@ def read_fasta(path: Path) -> "OrderedDict[str, Tuple[str, str]]":
     """
     Return OrderedDict:
       key   = first token in FASTA header
-      value = (full header without '>', sequence)
+      value = (first token in FASTA header, sequence)
     """
     if not path.exists():
         raise FileNotFoundError(f"FASTA file not found: {path}")
@@ -128,7 +128,8 @@ def read_fasta(path: Path) -> "OrderedDict[str, Tuple[str, str]]":
         elif seq_id in records:
             raise ValueError(f"Duplicate FASTA ID '{seq_id}' found in {path}")
         else:
-            records[seq_id] = (header, sequence)
+            # Drop header descriptions so tree tools see bare IDs
+            records[seq_id] = (seq_id, sequence)
 
         header = None
         chunks = []
@@ -389,6 +390,7 @@ def build_iqtree_command(
     bootstrap_replicates: int,
     extra_args: Optional[str],
     redo: bool,
+    seed: Optional[int] = None,
 ) -> List[str]:
     command = [
         iqtree_bin,
@@ -421,6 +423,10 @@ def build_iqtree_command(
         else:
             raise ValueError(f"Unsupported bootstrap method: {bootstrap_method}")
 
+    # A fixed seed (with a fixed thread count) makes the tree reproducible.
+    if seed is not None:
+        command.extend(["-seed", str(seed)])
+
     if redo:
         command.append("-redo")
 
@@ -430,12 +436,25 @@ def build_iqtree_command(
     return command
 
 
+def write_unlabelled_tree(tree_path: Path, output_path: Path) -> None:
+    """
+    Copy a Newick tree without internal-node labels.
+
+    TreeTime keeps existing internal labels as node names, so IQ-TREE support
+    labels such as "100/100" would become duplicate ancestral-sequence IDs.
+    Unlabelled nodes are given unique NODE_* names by TreeTime instead.
+    """
+    newick = tree_path.read_text()
+    output_path.write_text(re.sub(r"\)[^:,();]+", ")", newick))
+
+
 def build_treetime_ancestral_command(
     treetime_bin: str,
     alignment_path: Path,
     tree_path: Path,
     outdir: Path,
     extra_args: Optional[str] = None,
+    seed: Optional[int] = None,
 ) -> List[str]:
     command = [
         treetime_bin,
@@ -447,6 +466,9 @@ def build_treetime_ancestral_command(
         "--outdir",
         str(outdir),
     ]
+
+    if seed is not None:
+        command.extend(["--rng-seed", str(seed)])
 
     if extra_args:
         command.extend(shlex.split(extra_args))
@@ -572,7 +594,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--threads",
         default="8",
-        help="Threads passed to IQ-TREE -nt. Default: AUTO",
+        help="Threads passed to IQ-TREE -nt. Default: 8",
     )
     parser.add_argument(
         "--iqtree-bin",
@@ -597,6 +619,15 @@ def parse_args() -> argparse.Namespace:
         help='Extra IQ-TREE arguments as a quoted string, e.g. "--alrt 1000 -safe".',
     )
 
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=12345,
+        help=(
+            "Random seed for IQ-TREE (-seed) and TreeTime (--rng-seed), so reruns give "
+            "the same tree. Needs a fixed --threads (not AUTO). Default: 12345"
+        ),
+    )
     parser.add_argument(
         "--skip-treetime",
         action="store_true",
@@ -660,6 +691,12 @@ def main() -> int:
             "because the tree normally must already contain all taxa in the alignment."
         )
 
+    if str(args.threads).upper() == "AUTO":
+        logging.warning(
+            "--threads AUTO: IQ-TREE results are not reproducible even with --seed; "
+            "set a fixed thread count."
+        )
+
     output_root = args.output_dir if args.output_dir.is_absolute() else args.base_dir / args.output_dir
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -721,6 +758,7 @@ def main() -> int:
             bootstrap_replicates=args.bootstrap_replicates,
             extra_args=args.extra_iqtree_args,
             redo=args.redo,
+            seed=args.seed,
         )
 
         run_command(command, dry_run=args.dry_run)
@@ -736,12 +774,17 @@ def main() -> int:
                     f"Expected IQ-TREE output tree not found: {iqtree_treefile}"
                 )
 
+            treetime_input_tree = clade_out_dir / f"{clade_safe}.treetime_input.nwk"
+            if not args.dry_run:
+                write_unlabelled_tree(iqtree_treefile, treetime_input_tree)
+
             treetime_command = build_treetime_ancestral_command(
                 treetime_bin=args.treetime_bin,
                 alignment_path=merged_alignment_path,
-                tree_path=iqtree_treefile,
+                tree_path=treetime_input_tree,
                 outdir=treetime_outdir,
                 extra_args=args.extra_treetime_args,
+                seed=args.seed,
             )
 
             run_command(treetime_command, dry_run=args.dry_run)

@@ -1,7 +1,9 @@
 [console_scripts]
 maddog-assign-nodes = maddog.scripts.AssignNodeDetails:main
 maddog-assignment = maddog.scripts.Assignment:main
+maddog-emerging-lineage = maddog.scripts.EmergingLineage:main
 maddog-lineage-assignment = maddog.scripts.LineageAssignment:main
 maddog-phylogeny = maddog.scripts.Phylogeny:main
 maddog-reduce-lineages = maddog.scripts.reduce_tip_lineage_assignments_mrca:main
+maddog-reference-lineages = maddog.scripts.ReferenceLineages:main
 maddog-reroot = maddog.scripts.TreeReRoot:main

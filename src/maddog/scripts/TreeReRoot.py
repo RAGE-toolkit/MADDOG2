@@ -3,10 +3,16 @@
 import argparse
 import copy
 import os
+import re
 import sys
 
 from Bio import Phylo
+try:
+    from maddog.scripts.deep_recursion import run_with_deep_recursion
+except ImportError:  # run directly as a script path
+    from deep_recursion import run_with_deep_recursion
 
+SUPPORT_LABEL = re.compile(r"\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)+")
 
 class Tree_Rerooter:
 
@@ -70,13 +76,25 @@ class Tree_Rerooter:
                 continue
 
             split = self.canonical_split(descendants, all_taxa)
+            support = self.node_support(node)
 
             if split not in supports:
-                supports[split] = node.confidence
-            elif supports[split] is None and node.confidence is not None:
-                supports[split] = node.confidence
+                supports[split] = support
+            elif supports[split] is None and support is not None:
+                supports[split] = support
 
         return supports
+
+    def node_support(self, node):
+        # Bio.Phylo stores single-value supports in node.confidence, but parses
+        # IQ-TREE combined labels such as "100/95" (SH-aLRT/UFBoot) as node.name.
+        if node.confidence is not None:
+            return node.confidence
+
+        if node.name and SUPPORT_LABEL.fullmatch(node.name):
+            return node.name
+
+        return None
 
     def find_outgroup(self, tree):
         lookup = self.terminal_lookup(tree)
@@ -145,7 +163,13 @@ class Tree_Rerooter:
                 continue
 
             split = self.canonical_split(descendants, all_taxa)
-            node.confidence = supports.get(split)
+            support = supports.get(split)
+
+            if isinstance(support, str):
+                node.confidence = None
+                node.name = support
+            else:
+                node.confidence = support
 
         self.remove_duplicate_root_support(tree)
 
@@ -159,10 +183,9 @@ class Tree_Rerooter:
         first_size = len(first.get_terminals())
         second_size = len(second.get_terminals())
 
-        if first_size <= second_size:
-            second.confidence = None
-        else:
-            first.confidence = None
+        duplicate = second if first_size <= second_size else first
+        duplicate.confidence = None
+        duplicate.name = None
 
     def format_support(self, value):
         if value is None:
@@ -228,7 +251,7 @@ class Tree_Rerooter:
         count = 0
 
         for node in tree.get_nonterminals():
-            if node is not tree.root and node.confidence is not None:
+            if node is not tree.root and self.node_support(node) is not None:
                 count += 1
 
         return count
@@ -287,7 +310,7 @@ class Tree_Rerooter:
         print("Output tree: " + self.output_tree)
 
 
-def main():
+def _main():
     parser = argparse.ArgumentParser(
         description=(
             "Reroot a Newick or IQ-TREE contree using an outgroup. "
@@ -357,6 +380,10 @@ def main():
         return 1
 
     return 0
+
+
+def main():
+    return run_with_deep_recursion(_main)
 
 
 if __name__ == "__main__":

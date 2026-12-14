@@ -13,36 +13,6 @@ from Bio import Phylo
 from Bio.Phylo.BaseTree import Clade, Tree
 
 
-"""
-Reduce a detailed tip-lineage assignment table using an actual phylogenetic
-Newick tree.
-
-For every currently represented lineage, the script:
-    1. collects the sequence IDs assigned to that lineage;
-    2. calculates their MRCA in the supplied tree;
-    3. identifies the nearest other represented lineage whose MRCA is a strict
-       ancestor of that MRCA;
-    4. merges undersized lineages into that phylogenetic parent;
-    5. recalculates counts and MRCAs after every iteration.
-
-The input assignment table must contain at least:
-    sequence_id, lineage
-
-The tree terminal names must match sequence_id values, unless an assignment
-contains sequences absent from the tree and --allow-missing-tree-tips is used.
-
-Example:
-    python reduce_tip_lineage_assignments_mrca.py \
-        --assignments test_july31.tip_lineage_assignments.tsv \
-        --tree full_tree.treefile \
-        --output test_july31.mrca_reduced.tip_lineage_assignments.tsv \
-        --mapping-output test_july31.mrca_lineage_reduction_map.tsv \
-        --summary-output test_july31.mrca_reduced.lineage_summary.tsv \
-        --mrca-output test_july31.mrca_nodes.tsv \
-        --min-lineage-size 20
-"""
-
-
 def read_table(path: Path) -> pd.DataFrame:
     if path.suffix.lower() == ".csv":
         return pd.read_csv(path)

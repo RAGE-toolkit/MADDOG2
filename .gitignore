@@ -1,12 +1,48 @@
+*.html
+EBLV-1
+emerging_reference.sh
+gB_matrix_raw.tsv
+generate_reference.sh
+highlight.tsv
+metadata.tsv
+PHL.sh
+plot_highlight_tree.py
+RABV_emergine_lineages.html
+Treemmer_v0.3.py
+clade_based_trees-0
+extract_sub_tree
 all_tmps
 tmp_del
 src/maddog/scripts/junk
 *.pyc
 junk
-rabv-gDB_16062026.db
 clade_based_trees
 test_data
 reference
 steps.txt
 tmp
 python_commands.sh
+Nipha
+tmp_dec10
+
+# --- data and analysis, not the tool ---
+# Reference data lives in its own repository; the tool is not mixed with the DB.
+Datasets/
+# Analysis runs, concordance checks and figure generation.
+Analysis/
+concordance_AF1b/
+concordance_SEA5/
+figures/
+# Previous MADDOG version (the old rule said MADDOG-OLD; the directory is
+# MADDOG_OLD, so nothing was matched).
+MADDOG_OLD/
+# Database snapshots (replaces the single rabv-gDB_16062026.db entry).
+*.db
+
+# --- backups and scratch ---
+*.bak
+*.bak-*
+tmp_*
+__pycache__/
+karnataka.tsv
+asian_clades.tsv

@@ -10,8 +10,11 @@ src/maddog.egg-info/requires.txt
 src/maddog.egg-info/top_level.txt
 src/maddog/scripts/AssignNodeDetails.py
 src/maddog/scripts/Assignment.py
+src/maddog/scripts/EmergingLineage.py
+src/maddog/scripts/GenerateReferenceLineage.py
 src/maddog/scripts/LineageAssignment.py
 src/maddog/scripts/Phylogeny.py
+src/maddog/scripts/ReferenceLineages.py
 src/maddog/scripts/TreeReRoot.py
 src/maddog/scripts/__init__.py
 src/maddog/scripts/reduce_tip_lineage_assignments_mrca.py
